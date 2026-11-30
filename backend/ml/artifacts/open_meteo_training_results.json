@@ -1,0 +1,29 @@
+{
+    "best_model": "Random Forest",
+    "aqi_scale": "US AQI",
+    "data_source": "Open-Meteo",
+    "training_records": 2228,
+    "testing_records": 560,
+    "total_samples": 2788,
+    "test_start_date": "2026-07-12",
+    "results": [
+        {
+            "model": "Random Forest",
+            "mae": 9.417,
+            "rmse": 16.8609,
+            "r2": 0.9323
+        },
+        {
+            "model": "Extra Trees",
+            "mae": 9.4316,
+            "rmse": 16.2897,
+            "r2": 0.9369
+        },
+        {
+            "model": "Hist Gradient Boosting",
+            "mae": 9.8386,
+            "rmse": 17.7564,
+            "r2": 0.925
+        }
+    ]
+}
