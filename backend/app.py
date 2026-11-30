@@ -1,4 +1,4 @@
-
+import os
 from flask import Flask, jsonify
 from flask_cors import CORS
 
@@ -18,15 +18,22 @@ def create_app():
     # Load configuration
     app.config.from_object(Config)
 
-    # Enable CORS for React + Vite
+           # Enable CORS for local development and deployed frontend
+    allowed_origins = [
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+    ]
+
+    frontend_url = os.getenv("FRONTEND_URL")
+
+    if frontend_url:
+        allowed_origins.append(frontend_url.rstrip("/"))
+
     CORS(
         app,
         resources={
             r"/api/*": {
-                "origins": [
-                    "http://localhost:5173",
-                    "http://127.0.0.1:5173"
-                ]
+                "origins": allowed_origins
             }
         }
     )

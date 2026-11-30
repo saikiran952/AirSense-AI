@@ -1,5 +1,11 @@
+
 requests
 python-dotenv
 pymysql
 Flask
 Flask-Cors
+gunicorn
+numpy==2.5.5
+pandas==3.1.1
+scikit-learn==1.9.1
+joblib==1.6.0
