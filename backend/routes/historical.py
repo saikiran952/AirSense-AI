@@ -1,5 +1,7 @@
 
 import os
+import math
+import logging
 import requests
 
 from datetime import datetime
@@ -7,16 +9,17 @@ from flask import Blueprint, jsonify, request
 
 from database.db import get_db_connection
 
-
-# --------------------------------------------------
-# BLUEPRINT CONFIGURATION
-# --------------------------------------------------
+# ==================================================
+# CONFIGURATION
+# ==================================================
 
 historical_bp = Blueprint(
     "historical",
     __name__,
     url_prefix="/api/historical"
 )
+
+logger = logging.getLogger(__name__)
 
 XKDR_API_URL = "https://airquality.xkdr.org/v1/measurements"
 
@@ -36,25 +39,38 @@ SUPPORTED_POLLUTANTS = [
     "O3"
 ]
 
+SUPPORTED_AGGREGATIONS = [
+    "hourly",
+    "daily",
+    "monthly"
+]
+
 SOURCE_NAME = "XKDR India Air Quality Database"
 
+BATCH_SIZE = 100
 
-# --------------------------------------------------
-# COMMON VALIDATION
-# --------------------------------------------------
+# ==================================================
+# VALIDATION
+# ==================================================
 
 def validate_dates(start_date, end_date):
+
     try:
-        start = datetime.strptime(start_date, "%Y-%m-%d").date()
-        end = datetime.strptime(end_date, "%Y-%m-%d").date()
+        start = datetime.strptime(
+            start_date, "%Y-%m-%d"
+        ).date()
+
+        end = datetime.strptime(
+            end_date, "%Y-%m-%d"
+        ).date()
 
         return end >= start
 
     except (ValueError, TypeError):
         return False
 
-
 def validate_city_pollutant(city, pollutant):
+
     if city not in SUPPORTED_CITIES:
         return False, "Unsupported city"
 
@@ -63,10 +79,52 @@ def validate_city_pollutant(city, pollutant):
 
     return True, None
 
+def parse_limit(value, default=1000):
 
-# --------------------------------------------------
+    try:
+        limit = int(value)
+    except (ValueError, TypeError):
+        raise ValueError("limit must be a number")
+
+    if limit < 1 or limit > 10000:
+        raise ValueError("limit must be between 1 and 10000")
+
+    return limit
+
+def parse_period_start(value):
+
+    if not value:
+        raise ValueError("Missing period_start")
+
+    result = datetime.fromisoformat(
+        str(value).replace("Z", "+00:00")
+    )
+
+    # MySQL DATETIME does not store timezone information.
+    if result.tzinfo is not None:
+        result = result.replace(tzinfo=None)
+
+    return result
+
+def safe_number(value):
+
+    if value is None or value == "":
+        return None
+
+    try:
+        number = float(value)
+
+        if not math.isfinite(number):
+            return None
+
+        return number
+
+    except (ValueError, TypeError, OverflowError):
+        return None
+
+# ==================================================
 # FETCH DATA FROM XKDR
-# --------------------------------------------------
+# ==================================================
 
 def fetch_xkdr_data(
     city,
@@ -76,10 +134,13 @@ def fetch_xkdr_data(
     aggregation,
     limit
 ):
+
     api_key = os.getenv("XKDR_API_KEY")
 
     if not api_key:
-        raise ValueError("XKDR_API_KEY is not configured")
+        raise ValueError(
+            "XKDR_API_KEY is not configured"
+        )
 
     params = {
         "city": city,
@@ -99,32 +160,43 @@ def fetch_xkdr_data(
         XKDR_API_URL,
         params=params,
         headers=headers,
-        timeout=45
+        timeout=(10, 45)
     )
 
     response.raise_for_status()
 
     result = response.json()
 
+    if not isinstance(result, dict):
+        raise ValueError(
+            "Invalid response from XKDR"
+        )
+
     if not isinstance(result.get("data"), list):
-        raise ValueError("Unexpected response format from XKDR")
+        raise ValueError(
+            "XKDR response does not contain a valid data list"
+        )
 
     return result
 
-
-# --------------------------------------------------
-# SAVE HISTORICAL DATA INTO MYSQL
-# --------------------------------------------------
+# ==================================================
+# SAVE HISTORICAL RECORDS INTO MYSQL
+# ==================================================
 
 def save_historical_records(city, records):
 
-    connection = get_db_connection()
-    cursor = connection.cursor()
+    connection = None
+    cursor = None
 
     processed = 0
     skipped = 0
 
     try:
+
+        connection = get_db_connection()
+        cursor = connection.cursor()
+
+        # Find city ID
         cursor.execute(
             """
             SELECT id
@@ -170,98 +242,172 @@ def save_historical_records(city, records):
                 source = VALUES(source)
         """
 
+        batch = []
+
         for record in records:
+
             try:
-                period_start = datetime.fromisoformat(
-                    record["period_start"]
+
+                if not isinstance(record, dict):
+                    skipped += 1
+                    continue
+
+                period_start = parse_period_start(
+                    record.get("period_start")
                 )
 
-                cursor.execute(
-                    insert_query,
-                    (
-                        city_id,
-                        record.get("station_id"),
-                        record.get("parameter_name"),
-                        period_start,
-                        record.get("mean"),
-                        record.get("min"),
-                        record.get("max"),
-                        record.get("n"),
-                        record.get("unit"),
-                        SOURCE_NAME
-                    )
+                parameter_name = (
+                    record.get("parameter_name")
                 )
 
-                processed += 1
+                if parameter_name not in SUPPORTED_POLLUTANTS:
+                    skipped += 1
+                    continue
 
-            except (KeyError, TypeError, ValueError):
+                mean_value = safe_number(
+                    record.get("mean")
+                )
+
+                min_value = safe_number(
+                    record.get("min")
+                )
+
+                max_value = safe_number(
+                    record.get("max")
+                )
+
+                sample_count = record.get("n")
+
+                if sample_count is not None:
+                    try:
+                        sample_count = int(sample_count)
+                    except (ValueError, TypeError, OverflowError):
+                        sample_count = None
+
+                station_id = (
+                    str(record.get("station_id") or "")[:150]
+                )
+
+                unit = record.get("unit")
+
+                if unit is not None:
+                    unit = str(unit)[:50]
+
+                batch.append((
+                    city_id,
+                    station_id,
+                    parameter_name,
+                    period_start,
+                    mean_value,
+                    min_value,
+                    max_value,
+                    sample_count,
+                    unit,
+                    SOURCE_NAME
+                ))
+
+            except (ValueError, TypeError, KeyError):
                 skipped += 1
+
+        # Insert in batches
+        for index in range(0, len(batch), BATCH_SIZE):
+
+            current_batch = batch[
+                index:index + BATCH_SIZE
+            ]
+
+            cursor.executemany(
+                insert_query,
+                current_batch
+            )
+
+            connection.commit()
+
+            processed += len(current_batch)
 
         return {
             "city": city,
             "processed_rows": processed,
-            "skipped_rows": skipped
+            "skipped_rows": skipped,
+            "batch_size": BATCH_SIZE
         }
 
+    except Exception:
+
+        if connection:
+            connection.rollback()
+
+        logger.exception(
+            "Historical database import failed for %s",
+            city
+        )
+
+        raise
+
     finally:
-        cursor.close()
-        connection.close()
 
+        if cursor:
+            cursor.close()
 
-# --------------------------------------------------
-# API 1: FETCH HISTORICAL DATA FROM XKDR
+        if connection:
+            connection.close()
+
+# ==================================================
+# API 1: FETCH HISTORICAL DATA
 # GET /api/historical/data
-# --------------------------------------------------
+# ==================================================
 
 @historical_bp.route("/data", methods=["GET"])
 def get_historical_data():
 
-    city = request.args.get("city", "Chennai").strip()
-    pollutant = request.args.get("parameter", "PM2.5").strip()
-    start_date = request.args.get("start", "2024-01-01")
-    end_date = request.args.get("end", "2024-01-01")
+    city = request.args.get(
+        "city", "Chennai"
+    ).strip()
+
+    pollutant = request.args.get(
+        "parameter", "PM2.5"
+    ).strip()
+
+    start_date = request.args.get(
+        "start", "2024-01-01"
+    ).strip()
+
+    end_date = request.args.get(
+        "end", "2024-01-01"
+    ).strip()
 
     aggregation = request.args.get(
         "agg", "hourly"
     ).strip().lower()
 
     try:
-        limit = int(request.args.get("limit", 1000))
-    except ValueError:
-        return jsonify({
-            "status": "error",
-            "message": "limit must be a number"
-        }), 400
 
-    valid, error = validate_city_pollutant(
-        city, pollutant
-    )
+        limit = parse_limit(
+            request.args.get("limit", 1000)
+        )
 
-    if not valid:
-        return jsonify({
-            "status": "error",
-            "message": error
-        }), 400
+        valid, error = validate_city_pollutant(
+            city, pollutant
+        )
 
-    if aggregation not in ["hourly", "daily", "monthly"]:
-        return jsonify({
-            "status": "error",
-            "message": "Invalid aggregation"
-        }), 400
+        if not valid:
+            return jsonify({
+                "status": "error",
+                "message": error
+            }), 400
 
-    if limit < 1 or limit > 10000:
-        return jsonify({
-            "status": "error",
-            "message": "limit must be between 1 and 10000"
-        }), 400
+        if aggregation not in SUPPORTED_AGGREGATIONS:
+            return jsonify({
+                "status": "error",
+                "message": "Invalid aggregation"
+            }), 400
 
-    if not validate_dates(start_date, end_date):
-        return jsonify({
-            "status": "error",
-            "message": "Invalid date range. Use YYYY-MM-DD."
-        }), 400
+        if not validate_dates(start_date, end_date):
+            return jsonify({
+                "status": "error",
+                "message": "Invalid date range. Use YYYY-MM-DD."
+            }), 400
 
-    try:
         result = fetch_xkdr_data(
             city,
             pollutant,
@@ -281,30 +427,42 @@ def get_historical_data():
             "data": result.get("data", [])
         }), 200
 
-    except requests.exceptions.Timeout:
-        return jsonify({
-            "status": "error",
-            "message": "Historical API request timed out"
-        }), 504
-
-    except requests.exceptions.RequestException as error:
-        return jsonify({
-            "status": "error",
-            "message": "Historical provider connection failed",
-            "details": str(error)
-        }), 502
-
     except ValueError as error:
+
         return jsonify({
             "status": "error",
             "message": str(error)
+        }), 400
+
+    except requests.exceptions.Timeout:
+
+        return jsonify({
+            "status": "error",
+            "message": "XKDR request timed out"
+        }), 504
+
+    except requests.exceptions.RequestException:
+
+        logger.exception("XKDR API request failed")
+
+        return jsonify({
+            "status": "error",
+            "message": "Historical provider connection failed"
+        }), 502
+
+    except Exception:
+
+        logger.exception("Historical data fetch failed")
+
+        return jsonify({
+            "status": "error",
+            "message": "Failed to fetch historical data"
         }), 500
 
-
-# --------------------------------------------------
+# ==================================================
 # API 2: IMPORT HISTORICAL DATA INTO MYSQL
 # POST /api/historical/import
-# --------------------------------------------------
+# ==================================================
 
 @historical_bp.route("/import", methods=["POST"])
 def import_historical_data():
@@ -312,53 +470,90 @@ def import_historical_data():
     body = request.get_json(silent=True) or {}
 
     city = body.get("city")
-    cities = [city] if city else SUPPORTED_CITIES
 
-    pollutant = body.get("parameter", "PM2.5")
-    start_date = body.get("start", "2024-01-01")
-    end_date = body.get("end", "2024-01-01")
+    cities = (
+        [city.strip()]
+        if isinstance(city, str) and city.strip()
+        else SUPPORTED_CITIES
+    )
+
+    pollutant = body.get(
+        "parameter", "PM2.5"
+    )
+
+    start_date = body.get(
+        "start", "2024-01-01"
+    )
+
+    end_date = body.get(
+        "end", "2024-01-01"
+    )
 
     aggregation = body.get(
         "agg", "hourly"
-    ).lower()
+    )
 
-    try:
-        limit = int(body.get("limit", 1000))
-    except (ValueError, TypeError):
+    if not isinstance(pollutant, str):
         return jsonify({
             "status": "error",
-            "message": "limit must be a number"
+            "message": "Invalid pollutant"
         }), 400
 
-    if any(item not in SUPPORTED_CITIES for item in cities):
-        return jsonify({
-            "status": "error",
-            "message": "Unsupported city",
-            "supported_cities": SUPPORTED_CITIES
-        }), 400
-
-    if pollutant not in SUPPORTED_POLLUTANTS:
-        return jsonify({
-            "status": "error",
-            "message": "Unsupported pollutant"
-        }), 400
-
-    if aggregation not in ["hourly", "daily", "monthly"]:
+    if not isinstance(aggregation, str):
         return jsonify({
             "status": "error",
             "message": "Invalid aggregation"
         }), 400
 
-    if limit < 1 or limit > 10000:
+    if not isinstance(start_date, str) or not isinstance(end_date, str):
         return jsonify({
             "status": "error",
-            "message": "limit must be between 1 and 10000"
+            "message": "Dates must use YYYY-MM-DD format"
         }), 400
 
-    if not validate_dates(start_date, end_date):
+    pollutant = pollutant.strip()
+    aggregation = aggregation.strip().lower()
+
+    try:
+
+        limit = parse_limit(
+            body.get("limit", 1000)
+        )
+
+        if any(
+            not isinstance(item, str)
+            or item not in SUPPORTED_CITIES
+            for item in cities
+        ):
+            return jsonify({
+                "status": "error",
+                "message": "Unsupported city",
+                "supported_cities": SUPPORTED_CITIES
+            }), 400
+
+        if pollutant not in SUPPORTED_POLLUTANTS:
+            return jsonify({
+                "status": "error",
+                "message": "Unsupported pollutant"
+            }), 400
+
+        if aggregation not in SUPPORTED_AGGREGATIONS:
+            return jsonify({
+                "status": "error",
+                "message": "Invalid aggregation"
+            }), 400
+
+        if not validate_dates(start_date, end_date):
+            return jsonify({
+                "status": "error",
+                "message": "Invalid date range"
+            }), 400
+
+    except ValueError as error:
+
         return jsonify({
             "status": "error",
-            "message": "Invalid date range"
+            "message": str(error)
         }), 400
 
     results = []
@@ -366,6 +561,7 @@ def import_historical_data():
     for selected_city in cities:
 
         try:
+
             api_result = fetch_xkdr_data(
                 selected_city,
                 pollutant,
@@ -384,56 +580,87 @@ def import_historical_data():
 
             results.append({
                 **save_result,
+                "status": "success",
                 "truncated": api_result.get(
                     "meta", {}
                 ).get("truncated", False),
                 "source": SOURCE_NAME
             })
 
-        except requests.exceptions.RequestException as error:
+        except requests.exceptions.Timeout:
+
             results.append({
                 "city": selected_city,
                 "status": "error",
-                "message": str(error)
+                "message": "XKDR request timed out"
             })
 
-        except Exception as error:
+        except requests.exceptions.RequestException:
+
+            logger.exception(
+                "XKDR request failed for %s",
+                selected_city
+            )
+
             results.append({
                 "city": selected_city,
                 "status": "error",
-                "message": str(error)
+                "message": "XKDR provider connection failed"
+            })
+
+        except Exception:
+
+            logger.exception(
+                "Historical import failed for %s",
+                selected_city
+            )
+
+            results.append({
+                "city": selected_city,
+                "status": "error",
+                "message": "Database import failed. Check Render logs."
             })
 
     success_count = sum(
         1 for item in results
-        if "processed_rows" in item
+        if item.get("status") == "success"
+    )
+
+    overall_status = (
+        "success"
+        if success_count == len(cities)
+        else "partial"
+        if success_count > 0
+        else "error"
     )
 
     return jsonify({
-        "status": (
-            "success"
-            if success_count == len(cities)
-            else "partial"
-        ),
+        "status": overall_status,
         "message": "Historical import completed",
+        "successful_cities": success_count,
+        "total_cities": len(cities),
         "parameter": pollutant,
         "start": start_date,
         "end": end_date,
         "aggregation": aggregation,
         "results": results
-    }), 200
+    }), 200 if success_count > 0 else 500
 
-
-# --------------------------------------------------
-# API 3: GET STORED HISTORICAL DATA FROM MYSQL
+# ==================================================
+# API 3: GET STORED HISTORICAL DATA
 # GET /api/historical/stored
-# --------------------------------------------------
+# ==================================================
 
 @historical_bp.route("/stored", methods=["GET"])
 def get_stored_historical_data():
 
-    city = request.args.get("city", "Chennai").strip()
-    pollutant = request.args.get("parameter", "PM2.5").strip()
+    city = request.args.get(
+        "city", "Chennai"
+    ).strip()
+
+    pollutant = request.args.get(
+        "parameter", "PM2.5"
+    ).strip()
 
     start_date = request.args.get(
         "start", "2024-01-01"
@@ -447,39 +674,30 @@ def get_stored_historical_data():
         "station", ""
     ).strip()
 
-    try:
-        limit = int(request.args.get("limit", 5000))
-    except ValueError:
-        return jsonify({
-            "status": "error",
-            "message": "limit must be a number"
-        }), 400
-
-    valid, error = validate_city_pollutant(
-        city, pollutant
-    )
-
-    if not valid:
-        return jsonify({
-            "status": "error",
-            "message": error
-        }), 400
-
-    if limit < 1 or limit > 10000:
-        return jsonify({
-            "status": "error",
-            "message": "limit must be between 1 and 10000"
-        }), 400
-
-    if not validate_dates(start_date, end_date):
-        return jsonify({
-            "status": "error",
-            "message": "Invalid date range. Use YYYY-MM-DD."
-        }), 400
-
     connection = None
 
     try:
+
+        limit = parse_limit(
+            request.args.get("limit", 5000)
+        )
+
+        valid, error = validate_city_pollutant(
+            city, pollutant
+        )
+
+        if not valid:
+            return jsonify({
+                "status": "error",
+                "message": error
+            }), 400
+
+        if not validate_dates(start_date, end_date):
+            return jsonify({
+                "status": "error",
+                "message": "Invalid date range. Use YYYY-MM-DD."
+            }), 400
+
         connection = get_db_connection()
 
         with connection.cursor() as cursor:
@@ -528,7 +746,6 @@ def get_stored_historical_data():
 
             rows = cursor.fetchall()
 
-            # Get available stations
             station_sql = """
                 SELECT DISTINCT h.station_id
                 FROM historical_air_quality h
@@ -551,11 +768,11 @@ def get_stored_historical_data():
         data = []
 
         for row in rows:
-            row["period_start"] = (
-                row["period_start"].isoformat()
-                if row["period_start"]
-                else None
-            )
+
+            if row["period_start"]:
+                row["period_start"] = (
+                    row["period_start"].isoformat()
+                )
 
             data.append(row)
 
@@ -572,13 +789,25 @@ def get_stored_historical_data():
             "data": data
         }), 200
 
-    except Exception as error:
+    except ValueError as error:
+
         return jsonify({
             "status": "error",
-            "message": "Failed to retrieve stored historical data",
-            "details": str(error)
+            "message": str(error)
+        }), 400
+
+    except Exception:
+
+        logger.exception(
+            "Stored historical data retrieval failed"
+        )
+
+        return jsonify({
+            "status": "error",
+            "message": "Failed to retrieve stored historical data"
         }), 500
 
     finally:
+
         if connection:
             connection.close()
